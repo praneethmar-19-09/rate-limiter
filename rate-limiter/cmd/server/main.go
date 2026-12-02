@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/praneethm/rate-limiter/internal/config"
 	"github.com/praneethm/rate-limiter/internal/envoyrls"
+	appmetrics "github.com/praneethm/rate-limiter/internal/metrics"
 	"github.com/praneethm/rate-limiter/internal/ratelimit"
 	"github.com/praneethm/rate-limiter/internal/redisstore"
 )
@@ -41,6 +44,7 @@ func main() {
 		},
 	)
 	cancel()
+
 	if err != nil {
 		log.Fatalf("Redis initialization failed: %v", err)
 	}
@@ -52,12 +56,15 @@ func main() {
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
+
 		for {
 			select {
 			case <-ctx.Done():
 				return
+
 			case <-ticker.C:
 				stats := redisClient.PoolStats()
+
 				log.Printf(
 					"Redis pool: total=%d idle=%d stale=%d hits=%d misses=%d timeouts=%d",
 					stats.TotalConns,
@@ -90,24 +97,39 @@ func main() {
 		BlockDuration: cfg.RateLimitBlockDuration,
 	}
 
-	// 7. Create the Envoy RLS handler.
+	// 7. Initialize Prometheus metrics.
+	metricsCollector := appmetrics.New()
+
+	// 8. Create the Envoy RLS handler.
 	handler, err := envoyrls.NewHandler(
 		limiter,
 		cfg.RateLimitDomain,
 		policy,
+		metricsCollector,
 	)
 	if err != nil {
 		log.Fatalf("Failed to create Envoy RLS handler: %v", err)
 	}
 
-	// 8. Create the gRPC server.
+	// 9. Create the gRPC server.
 	server, err := envoyrls.NewServer(cfg.RLSAddr, handler)
 	if err != nil {
 		log.Fatalf("Failed to create gRPC server: %v", err)
 	}
 
+	// 10. Create the HTTP metrics server.
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", metricsCollector.Handler())
+
+	metricsServer := &http.Server{
+		Addr:              ":9090",
+		Handler:           metricsMux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
 	log.Println("Envoy Rate Limit Service listening on", cfg.RLSAddr)
 	log.Println("Rate-limit domain:", cfg.RateLimitDomain)
+	log.Println("Prometheus metrics listening on :9090")
 
 	log.Printf(
 		"Policy: limit=%d, window=%s, block=%s",
@@ -116,22 +138,49 @@ func main() {
 		policy.BlockDuration,
 	)
 
-	// 9. Serve gRPC requests.
+	// 11. Start both servers.
 	serverErr := make(chan error, 1)
+	metricsServerErr := make(chan error, 1)
 
 	go func() {
 		serverErr <- server.Serve()
 	}()
 
+	go func() {
+		err := metricsServer.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			metricsServerErr <- err
+		}
+	}()
+
+	// 12. Wait for shutdown or server failure.
 	select {
 	case err := <-serverErr:
 		if err != nil {
-			log.Fatalf("gRPC server failed: %v", err)
+			log.Printf("gRPC server stopped with error: %v", err)
+		} else {
+			log.Println("gRPC server stopped")
 		}
+
+	case err := <-metricsServerErr:
+		log.Printf("Metrics HTTP server failed: %v", err)
 
 	case <-ctx.Done():
 		log.Println("Shutdown signal received")
-		server.GracefulStop()
-		log.Println("gRPC server stopped")
 	}
+
+	// 13. Gracefully shut down both servers.
+	server.GracefulStop()
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+	defer shutdownCancel()
+
+	if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Metrics server shutdown error: %v", err)
+	}
+
+	log.Println("Application shutdown completed")
 }

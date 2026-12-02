@@ -1,4 +1,3 @@
-
 package metrics
 
 import (
@@ -52,4 +51,3 @@ func (m *Metrics) ObserveRequest(outcome string, duration time.Duration) {
 func (m *Metrics) Handler() http.Handler {
 	return promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{})
 }
-

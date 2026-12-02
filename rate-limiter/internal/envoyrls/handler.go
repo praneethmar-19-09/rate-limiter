@@ -1,13 +1,13 @@
-// handler.go will translate Envoy's descriptors into inputs for your existing limiter.
-
 package envoyrls
 
 import (
 	"context"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/envoyproxy/go-control-plane/envoy/service/ratelimit/v3"
+	appmetrics "github.com/praneethm/rate-limiter/internal/metrics"
 	"github.com/praneethm/rate-limiter/internal/ratelimit"
 
 	"google.golang.org/grpc/codes"
@@ -21,12 +21,14 @@ type Handler struct {
 	limiter ratelimit.Limiter
 	domain  string
 	policy  ratelimit.Policy
+	metrics *appmetrics.Metrics
 }
 
 func NewHandler(
 	limiter ratelimit.Limiter,
 	domain string,
 	policy ratelimit.Policy,
+	metrics *appmetrics.Metrics,
 ) (*Handler, error) {
 	if limiter == nil {
 		return nil, fmt.Errorf("rate limiter must not be nil")
@@ -34,6 +36,10 @@ func NewHandler(
 
 	if domain == "" {
 		return nil, fmt.Errorf("rate-limit domain must not be empty")
+	}
+
+	if metrics == nil {
+		return nil, fmt.Errorf("metrics must not be nil")
 	}
 
 	if err := policy.Validate(); err != nil {
@@ -44,6 +50,7 @@ func NewHandler(
 		limiter: limiter,
 		domain:  domain,
 		policy:  policy,
+		metrics: metrics,
 	}, nil
 }
 
@@ -51,6 +58,14 @@ func (h *Handler) ShouldRateLimit(
 	ctx context.Context,
 	req *ratelimitv3.RateLimitRequest,
 ) (*ratelimitv3.RateLimitResponse, error) {
+
+	start := time.Now()
+	outcome := "error"
+
+	// Record one observation for every invocation.
+	defer func() {
+		h.metrics.ObserveRequest(outcome, time.Since(start))
+	}()
 
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request must not be nil")
@@ -75,6 +90,7 @@ func (h *Handler) ShouldRateLimit(
 	}
 
 	log.Printf("Rate-limit request received for client IP: %s", clientIP)
+
 	decision, err := h.limiter.Allow(ctx, clientIP, h.policy)
 	if err != nil {
 		return nil, status.Error(
@@ -90,9 +106,13 @@ func (h *Handler) ShouldRateLimit(
 	}
 
 	if decision.Allowed {
+		outcome = "allowed"
+
 		response.OverallCode = ratelimitv3.RateLimitResponse_OK
 		response.Statuses[0].Code = ratelimitv3.RateLimitResponse_OK
 	} else {
+		outcome = "denied"
+
 		response.OverallCode = ratelimitv3.RateLimitResponse_OVER_LIMIT
 		response.Statuses[0].Code = ratelimitv3.RateLimitResponse_OVER_LIMIT
 

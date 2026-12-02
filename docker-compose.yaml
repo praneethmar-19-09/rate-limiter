@@ -117,7 +117,7 @@ services:
     container_name: rate-limiter-prometheus
     restart: unless-stopped
     ports:
-      - "9091:9090"
+      - "9091:9090" 
     volumes:
       - ./prometheus/prometheus.yaml:/etc/prometheus/prometheus.yaml:ro
       - prometheus_data:/prometheus
@@ -144,6 +144,7 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/datasource:/etc/grafana/provisioning/datasources:ro
     depends_on:
       - prometheus
     networks:
